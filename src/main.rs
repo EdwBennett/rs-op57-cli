@@ -26,7 +26,7 @@ fn run(mut terminal: DefaultTerminal) -> std::io::Result<()> {
 }
 
 fn draw(frame: &mut Frame) {
-    let text = Paragraph::new("Hello, world! (press q to quit)")
+    let text = Paragraph::new("Hello, Ed! (press q to quit)")
         .bold()
         .alignment(Alignment::Center)
         .block(Block::bordered().title(" rs-op57-cli "));
