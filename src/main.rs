@@ -16,6 +16,8 @@ use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player};
 
 const DATA_DIR: &str = "data";
 const VISIBLE_ITEMS: u16 = 5;
+/// Redraw interval while a track is playing, so the elapsed time advances.
+const TICK_RATE: Duration = Duration::from_millis(250);
 
 struct Track {
     name: String,
@@ -31,7 +33,13 @@ struct App {
     /// Must outlive every `Player`: dropping it silences all audio.
     audio: MixerDeviceSink,
     /// The current track; replacing or dropping it stops playback.
-    player: Option<Player>,
+    playing: Option<Playing>,
+}
+
+struct Playing {
+    /// Index into `App::tracks`.
+    index: usize,
+    player: Player,
 }
 
 fn main() -> std::io::Result<()> {
@@ -72,10 +80,19 @@ fn load_mp3s(dir: &Path) -> std::io::Result<Vec<Track>> {
     Ok(tracks)
 }
 
-/// Formats as `m:ss`, rounded to the nearest second.
-fn format_duration(d: Duration) -> String {
-    let secs = (d + Duration::from_millis(500)).as_secs();
+/// Formats whole seconds as `m:ss`.
+fn format_secs(secs: u64) -> String {
     format!("{}:{:02}", secs / 60, secs % 60)
+}
+
+/// Track length, rounded to the nearest second.
+fn format_length(d: Duration) -> String {
+    format_secs((d + Duration::from_millis(500)).as_secs())
+}
+
+/// Elapsed time, truncated to whole seconds as media players count up.
+fn format_elapsed(d: Duration) -> String {
+    format_secs(d.as_secs())
 }
 
 impl App {
@@ -85,20 +102,38 @@ impl App {
             state: ListState::default().with_selected(Some(0)),
             exit: false,
             audio,
-            player: None,
+            playing: None,
         }
     }
 
     fn run(&mut self, terminal: &mut DefaultTerminal) -> std::io::Result<()> {
         while !self.exit {
+            self.clear_finished();
             terminal.draw(|frame| self.draw(frame))?;
-            if let Event::Key(key) = event::read()?
+            // Block until a key arrives when idle; wake periodically while playing.
+            let ready = match self.tick_rate() {
+                Some(timeout) => event::poll(timeout)?,
+                None => true,
+            };
+            if ready
+                && let Event::Key(key) = event::read()?
                 && key.kind == KeyEventKind::Press
             {
                 self.handle_key(key);
             }
         }
         Ok(())
+    }
+
+    fn tick_rate(&self) -> Option<Duration> {
+        self.playing.as_ref().map(|_| TICK_RATE)
+    }
+
+    /// Forgets a track that has played to the end, so ticking stops.
+    fn clear_finished(&mut self) {
+        if self.playing.as_ref().is_some_and(|p| p.player.empty()) {
+            self.playing = None;
+        }
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
@@ -115,15 +150,17 @@ impl App {
     /// Failures are ignored for now: silence is the only feedback.
     fn play_selected(&mut self) {
         // Stop first so a file that fails to decode doesn't leave the old track playing.
-        self.player = None;
+        self.playing = None;
 
         // The selection may be one past the end until the next render clamps it.
-        let Some(track) = self
+        let Some(index) = self
             .state
             .selected()
             .map(|i| i.min(self.tracks.len().saturating_sub(1)))
-            .and_then(|i| self.tracks.get(i))
         else {
+            return;
+        };
+        let Some(track) = self.tracks.get(index) else {
             return;
         };
 
@@ -136,7 +173,7 @@ impl App {
 
         let player = Player::connect_new(self.audio.mixer());
         player.append(source);
-        self.player = Some(player);
+        self.playing = Some(Playing { index, player });
     }
 
     fn draw(&mut self, frame: &mut Frame) {
@@ -156,17 +193,26 @@ impl App {
         frame.render_stateful_widget(list, list_area, &mut self.state);
 
         // Read the selection after rendering: the List clamps an out-of-range index.
-        let duration = self
-            .state
-            .selected()
-            .and_then(|i| self.tracks.get(i))
-            .map(|t| {
-                t.duration
-                    .map_or_else(|| "--:--".to_owned(), format_duration)
-            });
+        let Some(selected) = self.state.selected() else {
+            return;
+        };
+        let Some(track) = self.tracks.get(selected) else {
+            return;
+        };
 
-        if let Some(text) = duration {
-            frame.render_widget(Paragraph::new(format!(" Length: {text}")), duration_area);
-        }
+        let length = track
+            .duration
+            .map_or_else(|| "--:--".to_owned(), format_length);
+        // Elapsed time only belongs next to the length of the track that is playing.
+        let text = match &self.playing {
+            Some(playing) if playing.index == selected => {
+                format!(
+                    " Length: {} / {length}",
+                    format_elapsed(playing.player.get_pos())
+                )
+            }
+            _ => format!(" Length: {length}"),
+        };
+        frame.render_widget(Paragraph::new(text), duration_area);
     }
 }
