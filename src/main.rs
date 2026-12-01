@@ -1,51 +1,70 @@
+use std::{path::Path, time::Duration};
+
+use lofty::file::AudioFile;
 use ratatui::{
     DefaultTerminal, Frame,
     crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind},
-    layout::Rect,
+    layout::{Constraint, Layout},
     style::Style,
-    widgets::{Block, List, ListState},
+    widgets::{Block, List, ListState, Paragraph},
 };
 
 const DATA_DIR: &str = "data";
 const VISIBLE_ITEMS: u16 = 5;
 
+struct Track {
+    name: String,
+    /// `None` if the file's audio properties could not be read.
+    duration: Option<Duration>,
+}
+
 struct App {
-    files: Vec<String>,
+    tracks: Vec<Track>,
     state: ListState,
     exit: bool,
 }
 
 fn main() -> std::io::Result<()> {
-    let files = load_mp3s(DATA_DIR)?;
-    let mut app = App::new(files);
+    let tracks = load_mp3s(Path::new(DATA_DIR))?;
+    let mut app = App::new(tracks);
     ratatui::run(|terminal| app.run(terminal))
 }
 
-/// Top-level `.mp3` filenames (case-insensitive extension), sorted case-sensitively.
-fn load_mp3s(dir: &str) -> std::io::Result<Vec<String>> {
-    let mut names: Vec<String> = std::fs::read_dir(dir)?
+/// Top-level `.mp3` files (case-insensitive extension), sorted case-sensitively by name,
+/// with their play length read up front.
+fn load_mp3s(dir: &Path) -> std::io::Result<Vec<Track>> {
+    let mut tracks: Vec<Track> = std::fs::read_dir(dir)?
         .filter_map(Result::ok)
         .filter_map(|entry| {
             let path = entry.path();
             let is_mp3 = path
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("mp3"));
-            if is_mp3 && path.is_file() {
-                // assumes filename is valid UTF-8, otherwise skip
-                path.file_name().and_then(|n| n.to_str()).map(str::to_owned)
-            } else {
-                None
+            if !(is_mp3 && path.is_file()) {
+                return None;
             }
+            // assumes filename is valid UTF-8, otherwise skip
+            let name = path.file_name()?.to_str()?.to_owned();
+            let duration = lofty::read_from_path(&path)
+                .ok()
+                .map(|file| file.properties().duration());
+            Some(Track { name, duration })
         })
         .collect();
-    names.sort();
-    Ok(names)
+    tracks.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(tracks)
+}
+
+/// Formats as `m:ss`, rounded to the nearest second.
+fn format_duration(d: Duration) -> String {
+    let secs = (d + Duration::from_millis(500)).as_secs();
+    format!("{}:{:02}", secs / 60, secs % 60)
 }
 
 impl App {
-    fn new(files: Vec<String>) -> Self {
+    fn new(tracks: Vec<Track>) -> Self {
         Self {
-            files,
+            tracks,
             state: ListState::default().with_selected(Some(0)),
             exit: false,
         }
@@ -73,18 +92,30 @@ impl App {
     }
 
     fn draw(&mut self, frame: &mut Frame) {
-        let area = frame.area();
-        // Full width; 5 items + 2 border rows (clamped for very small windows).
-        let list_area = Rect {
-            height: (VISIBLE_ITEMS + 2).min(area.height),
-            ..area
-        };
+        // 5 items + 2 border rows, then one line for the duration.
+        let [list_area, duration_area, _] = Layout::vertical([
+            Constraint::Length(VISIBLE_ITEMS + 2),
+            Constraint::Length(1),
+            Constraint::Fill(1),
+        ])
+        .areas(frame.area());
 
-        let list = List::new(self.files.iter().map(String::as_str))
+        let list = List::new(self.tracks.iter().map(|t| t.name.as_str()))
             .block(Block::bordered().title(" data "))
             .highlight_style(Style::new().reversed())
             .highlight_symbol("▶ ");
 
         frame.render_stateful_widget(list, list_area, &mut self.state);
+
+        // Read the selection after rendering: the List clamps an out-of-range index.
+        let duration = self
+            .state
+            .selected()
+            .and_then(|i| self.tracks.get(i))
+            .map(|t| t.duration.map_or_else(|| "--:--".to_owned(), format_duration));
+
+        if let Some(text) = duration {
+            frame.render_widget(Paragraph::new(format!(" Length: {text}")), duration_area);
+        }
     }
 }
