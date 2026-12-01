@@ -8,8 +8,8 @@ use lofty::file::AudioFile;
 use ratatui::{
     DefaultTerminal, Frame,
     crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind},
-    layout::{Constraint, Layout},
-    style::Style,
+    layout::{Constraint, Layout, Rect},
+    style::{Style, Stylize},
     widgets::{Block, List, ListState, Paragraph},
 };
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player};
@@ -18,6 +18,8 @@ const DATA_DIR: &str = "data";
 const VISIBLE_ITEMS: u16 = 5;
 /// Redraw interval while a track is playing, so the elapsed time advances.
 const TICK_RATE: Duration = Duration::from_millis(250);
+/// Longest start-time input, e.g. `99:59`.
+const MAX_START_LEN: usize = 5;
 
 struct Track {
     name: String,
@@ -34,6 +36,10 @@ struct App {
     audio: MixerDeviceSink,
     /// The current track; replacing or dropping it stops playback.
     playing: Option<Playing>,
+    /// Start time as typed: digits and `:` only.
+    start_input: String,
+    /// Set when Enter was refused because `start_input` is invalid; cleared on edit.
+    start_error: bool,
 }
 
 struct Playing {
@@ -95,15 +101,54 @@ fn format_elapsed(d: Duration) -> String {
     format_secs(d.as_secs())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct InvalidStartTime;
+
+/// Parses a start time: empty (the beginning), bare seconds (`90`), or `m:ss` (`1:30`).
+/// Seconds after a colon must be exactly two digits below 60.
+fn parse_start(input: &str) -> Result<Duration, InvalidStartTime> {
+    let secs = match input.split_once(':') {
+        None if input.is_empty() => 0,
+        None => parse_digits(input)?,
+        Some((mins, secs)) => {
+            if secs.len() != 2 {
+                return Err(InvalidStartTime);
+            }
+            let (mins, secs) = (parse_digits(mins)?, parse_digits(secs)?);
+            if secs >= 60 {
+                return Err(InvalidStartTime);
+            }
+            mins * 60 + secs
+        }
+    };
+    Ok(Duration::from_secs(secs))
+}
+
+/// Non-empty ASCII digits only (`u64::from_str` would also accept a leading `+`).
+fn parse_digits(s: &str) -> Result<u64, InvalidStartTime> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(InvalidStartTime);
+    }
+    s.parse().map_err(|_| InvalidStartTime)
+}
+
 impl App {
     fn new(tracks: Vec<Track>, audio: MixerDeviceSink) -> Self {
         Self {
+            state: ListState::default().with_selected((!tracks.is_empty()).then_some(0)),
             tracks,
-            state: ListState::default().with_selected(Some(0)),
             exit: false,
             audio,
             playing: None,
+            start_input: String::new(),
+            start_error: false,
         }
+    }
+
+    /// The selected track's index. Selection is never moved past the end, so this
+    /// is only a guard.
+    fn selected_index(&self) -> Option<usize> {
+        self.state.selected().filter(|&i| i < self.tracks.len())
     }
 
     fn run(&mut self, terminal: &mut DefaultTerminal) -> std::io::Result<()> {
@@ -139,30 +184,63 @@ impl App {
     fn handle_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => self.exit = true,
-            KeyCode::Down | KeyCode::Char('j') => self.state.select_next(),
-            KeyCode::Up | KeyCode::Char('k') => self.state.select_previous(),
+            KeyCode::Down | KeyCode::Char('j') => self.select_next(),
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.state.select_previous();
+                self.stop_if_deselected();
+            }
             KeyCode::Enter => self.play_selected(),
+            KeyCode::Char(c) if c.is_ascii_digit() || c == ':' => {
+                if self.start_input.len() < MAX_START_LEN {
+                    self.start_input.push(c);
+                }
+                self.start_error = false;
+            }
+            KeyCode::Backspace => {
+                self.start_input.pop();
+                self.start_error = false;
+            }
             _ => {}
         }
     }
 
-    /// Stops any current track and plays the selected one.
-    /// Failures are ignored for now: silence is the only feedback.
+    /// Like `ListState::select_next`, but stays on the last item instead of moving past it.
+    fn select_next(&mut self) {
+        if let Some(i) = self.selected_index()
+            && i + 1 < self.tracks.len()
+        {
+            self.state.select(Some(i + 1));
+            self.stop_if_deselected();
+        }
+    }
+
+    /// Stops playback as soon as the selection leaves the playing track.
+    fn stop_if_deselected(&mut self) {
+        if self
+            .playing
+            .as_ref()
+            .is_some_and(|p| Some(p.index) != self.selected_index())
+        {
+            self.playing = None;
+        }
+    }
+
+    /// Stops any current track and plays the selected one from the typed start time.
+    /// An invalid start time is refused (leaving any current track playing) and flagged;
+    /// other failures are ignored for now: silence is the only feedback.
     fn play_selected(&mut self) {
+        let Ok(start) = parse_start(&self.start_input) else {
+            self.start_error = true;
+            return;
+        };
+
         // Stop first so a file that fails to decode doesn't leave the old track playing.
         self.playing = None;
 
-        // The selection may be one past the end until the next render clamps it.
-        let Some(index) = self
-            .state
-            .selected()
-            .map(|i| i.min(self.tracks.len().saturating_sub(1)))
-        else {
+        let Some(index) = self.selected_index() else {
             return;
         };
-        let Some(track) = self.tracks.get(index) else {
-            return;
-        };
+        let track = &self.tracks[index];
 
         let Some(source) = File::open(&track.path)
             .ok()
@@ -173,17 +251,25 @@ impl App {
 
         let player = Player::connect_new(self.audio.mixer());
         player.append(source);
+        // Must follow `append`: with nothing queued the seek is silently skipped.
+        // Past the end, the seek lands at the end and the track finishes at once.
+        if !start.is_zero() && player.try_seek(start).is_err() {
+            return;
+        }
         self.playing = Some(Playing { index, player });
     }
 
     fn draw(&mut self, frame: &mut Frame) {
-        // 5 items + 2 border rows, then one line for the duration.
-        let [list_area, duration_area, _] = Layout::vertical([
+        // 5 items + 2 border rows, one line for the duration, then the start-time box.
+        let [list_area, duration_area, start_area, _] = Layout::vertical([
             Constraint::Length(VISIBLE_ITEMS + 2),
             Constraint::Length(1),
+            Constraint::Length(3),
             Constraint::Fill(1),
         ])
         .areas(frame.area());
+        let [start_area, _] =
+            Layout::horizontal([Constraint::Length(16), Constraint::Fill(1)]).areas(start_area);
 
         let list = List::new(self.tracks.iter().map(|t| t.name.as_str()))
             .block(Block::bordered().title(" data "))
@@ -191,14 +277,12 @@ impl App {
             .highlight_symbol("▶ ");
 
         frame.render_stateful_widget(list, list_area, &mut self.state);
+        self.draw_start_input(frame, start_area);
 
-        // Read the selection after rendering: the List clamps an out-of-range index.
-        let Some(selected) = self.state.selected() else {
+        let Some(selected) = self.selected_index() else {
             return;
         };
-        let Some(track) = self.tracks.get(selected) else {
-            return;
-        };
+        let track = &self.tracks[selected];
 
         let length = track
             .duration
@@ -214,5 +298,56 @@ impl App {
             _ => format!(" Length: {length}"),
         };
         frame.render_widget(Paragraph::new(text), duration_area);
+    }
+
+    fn draw_start_input(&self, frame: &mut Frame, area: Rect) {
+        let block = Block::bordered().title(" start (m:ss) ");
+        let block = if self.start_error { block.red() } else { block };
+        let text = if self.start_input.is_empty() {
+            "0:00".dim()
+        } else {
+            self.start_input.as_str().into()
+        };
+        frame.render_widget(Paragraph::new(text).block(block), area);
+
+        // Keys always edit the box, so the cursor always sits at the end of the input.
+        let offset = u16::try_from(self.start_input.len()).unwrap_or(0);
+        frame.set_cursor_position((area.x + 1 + offset, area.y + 1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn secs(s: u64) -> Duration {
+        Duration::from_secs(s)
+    }
+
+    #[test]
+    fn empty_is_beginning() {
+        assert_eq!(parse_start(""), Ok(secs(0)));
+    }
+
+    #[test]
+    fn bare_number_is_seconds() {
+        assert_eq!(parse_start("0"), Ok(secs(0)));
+        assert_eq!(parse_start("90"), Ok(secs(90)));
+    }
+
+    #[test]
+    fn minutes_and_seconds() {
+        assert_eq!(parse_start("0:00"), Ok(secs(0)));
+        assert_eq!(parse_start("1:30"), Ok(secs(90)));
+        assert_eq!(parse_start("12:05"), Ok(secs(725)));
+    }
+
+    #[test]
+    fn rejects_invalid() {
+        for input in [
+            ":", "1:", ":30", "1:5", "1:75", "1:60", "1:2:3", "1:005", "+5", "a",
+        ] {
+            assert_eq!(parse_start(input), Err(InvalidStartTime), "{input:?}");
+        }
     }
 }
