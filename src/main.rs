@@ -20,6 +20,9 @@ const VISIBLE_ITEMS: u16 = 5;
 const TICK_RATE: Duration = Duration::from_millis(250);
 /// Longest start-time input, e.g. `99:59`.
 const MAX_START_LEN: usize = 5;
+/// Key reference shown under the start-time box; keep in sync with `handle_key`.
+const KEY_HELP: &str =
+    " ↑/k ↓/j select · Enter/p play · s stop · 0-9 : start · Bksp del · q/Esc quit";
 
 struct Track {
     name: String,
@@ -189,7 +192,8 @@ impl App {
                 self.state.select_previous();
                 self.stop_if_deselected();
             }
-            KeyCode::Enter => self.play_selected(),
+            KeyCode::Enter | KeyCode::Char('p') => self.play_selected(),
+            KeyCode::Char('s') => self.playing = None,
             KeyCode::Char(c) if c.is_ascii_digit() || c == ':' => {
                 if self.start_input.len() < MAX_START_LEN {
                     self.start_input.push(c);
@@ -260,11 +264,12 @@ impl App {
     }
 
     fn draw(&mut self, frame: &mut Frame) {
-        // 5 items + 2 border rows, one line for the duration, then the start-time box.
-        let [list_area, duration_area, start_area, _] = Layout::vertical([
+        // 5 items + 2 border rows, one line for the duration, the start-time box, key help.
+        let [list_area, duration_area, start_area, help_area, _] = Layout::vertical([
             Constraint::Length(VISIBLE_ITEMS + 2),
             Constraint::Length(1),
             Constraint::Length(3),
+            Constraint::Length(1),
             Constraint::Fill(1),
         ])
         .areas(frame.area());
@@ -278,6 +283,7 @@ impl App {
 
         frame.render_stateful_widget(list, list_area, &mut self.state);
         self.draw_start_input(frame, start_area);
+        frame.render_widget(Paragraph::new(KEY_HELP.dim()), help_area);
 
         let Some(selected) = self.selected_index() else {
             return;
